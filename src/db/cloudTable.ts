@@ -43,6 +43,28 @@ function requireUserId(): string {
 }
 
 /**
+ * Unlike a local Dexie table (whose update() is one atomic IndexedDB transaction, naturally
+ * serialized against concurrent writers by the browser), CloudTable.update() is a read-then-write
+ * over two separate network round trips. Two update() calls for the same row fired back-to-back
+ * (a double-tap on an increment button, two fields committed in quick succession) can otherwise
+ * interleave: the second call's read fetches the row before the first call's write has landed,
+ * so its write clobbers the first change. Queuing every mutation for a given row behind whatever
+ * is already in flight for that same row closes that window without needing a backend change.
+ */
+const rowQueues = new Map<string, Promise<unknown>>()
+
+function withRowLock<T>(tableName: string, id: string, fn: () => Promise<T>): Promise<T> {
+  const key = `${tableName}:${id}`
+  const previous = rowQueues.get(key) ?? Promise.resolve()
+  const run = previous.then(fn, fn)
+  rowQueues.set(
+    key,
+    run.catch(() => undefined),
+  )
+  return run
+}
+
+/**
  * Tables whose records carry a raw Blob field that can't go into JSON/JSONB directly. Serialized to
  * a data: URL string for storage (same technique already used by Settings → Export All Data) and
  * converted back to a real Blob on read.
@@ -267,32 +289,40 @@ export class CloudTable<T extends Record<string, unknown>> {
 
   async add(record: T): Promise<string> {
     const id = record.id as string
-    await insertRow(this.tableName, id, record)
-    emitDbChange()
-    return id
+    return withRowLock(this.tableName, id, async () => {
+      await insertRow(this.tableName, id, record)
+      emitDbChange()
+      return id
+    })
   }
 
   async put(record: T): Promise<string> {
     const id = record.id as string
-    await writeRow(this.tableName, id, record)
-    emitDbChange()
-    return id
+    return withRowLock(this.tableName, id, async () => {
+      await writeRow(this.tableName, id, record)
+      emitDbChange()
+      return id
+    })
   }
 
   async update(id: string, patch: Partial<T>): Promise<number> {
-    const existing = await fetchOneRow(this.tableName, id)
-    if (!existing) return 0
-    await writeRow(this.tableName, id, { ...existing, ...patch })
-    emitDbChange()
-    return 1
+    return withRowLock(this.tableName, id, async () => {
+      const existing = await fetchOneRow(this.tableName, id)
+      if (!existing) return 0
+      await writeRow(this.tableName, id, { ...existing, ...patch })
+      emitDbChange()
+      return 1
+    })
   }
 
   async delete(id: string): Promise<void> {
-    const client = await requireSupabase()
-    const userId = requireUserId()
-    const { error } = await client.from('records').delete().eq('user_id', userId).eq('table_name', this.tableName).eq('id', id)
-    if (error) throw error
-    emitDbChange()
+    return withRowLock(this.tableName, id, async () => {
+      const client = await requireSupabase()
+      const userId = requireUserId()
+      const { error } = await client.from('records').delete().eq('user_id', userId).eq('table_name', this.tableName).eq('id', id)
+      if (error) throw error
+      emitDbChange()
+    })
   }
 
   async bulkAdd(records: T[]): Promise<string> {

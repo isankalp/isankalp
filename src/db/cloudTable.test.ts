@@ -15,6 +15,8 @@ interface FakeRow {
  */
 function createFakeSupabaseClient() {
   let rows: FakeRow[] = []
+  let selectDelayMs = 0
+  let writeDelayMs = 0
 
   function matches(row: FakeRow, filters: [string, 'eq' | 'in', unknown][]): boolean {
     return filters.every(([col, op, val]) => {
@@ -64,8 +66,10 @@ function createFakeSupabaseClient() {
         return builder
       },
       then(resolve: (v: unknown) => void, reject: (e: unknown) => void) {
-        try {
+        ;(async () => {
+          try {
           if (mode === 'select') {
+            if (selectDelayMs > 0) await new Promise((r) => setTimeout(r, selectDelayMs))
             const matched = rows.filter((r) => matches(r, filters))
             if (selectOpts?.count === 'exact' && selectOpts?.head) {
               resolve({ data: null, error: null, count: matched.length })
@@ -79,6 +83,7 @@ function createFakeSupabaseClient() {
             return
           }
           if (mode === 'insert') {
+            if (writeDelayMs > 0) await new Promise((r) => setTimeout(r, writeDelayMs))
             for (const p of insertPayload) {
               if (rows.some((r) => r.user_id === p.user_id && r.table_name === p.table_name && r.id === p.id)) {
                 resolve({ error: { message: 'duplicate key value violates unique constraint' } })
@@ -90,6 +95,7 @@ function createFakeSupabaseClient() {
             return
           }
           if (mode === 'upsert') {
+            if (writeDelayMs > 0) await new Promise((r) => setTimeout(r, writeDelayMs))
             const idx = rows.findIndex(
               (r) => r.user_id === upsertPayload!.user_id && r.table_name === upsertPayload!.table_name && r.id === upsertPayload!.id,
             )
@@ -102,9 +108,10 @@ function createFakeSupabaseClient() {
             rows = rows.filter((r) => !matches(r, filters))
             resolve({ error: null })
           }
-        } catch (e) {
-          reject(e)
-        }
+          } catch (e) {
+            reject(e)
+          }
+        })()
       },
     }
     return builder
@@ -121,7 +128,21 @@ function createFakeSupabaseClient() {
     }
   }
 
-  return { from, channel, reset: () => (rows = []) }
+  return {
+    from,
+    channel,
+    reset: () => {
+      rows = []
+      selectDelayMs = 0
+      writeDelayMs = 0
+    },
+    setSelectDelay: (ms: number) => {
+      selectDelayMs = ms
+    },
+    setWriteDelay: (ms: number) => {
+      writeDelayMs = ms
+    },
+  }
 }
 
 const fakeClient = createFakeSupabaseClient()
@@ -277,6 +298,22 @@ describe('CloudTable', () => {
     expect(back?.blob.size).toBe(11)
     expect(back?.blob.type).toBe('audio/webm')
     expect(await back?.blob.text()).toBe('hello world')
+  })
+
+  it('serializes concurrent update() calls on the same row, so a slow read never clobbers an in-flight write', async () => {
+    const tasks = getCloudTable<FakeTask>('tasks')
+    await tasks.add({ id: 't1', dayId: 'd1', title: 'Read', createdAt: 1 })
+    fakeClient.setSelectDelay(20)
+    fakeClient.setWriteDelay(20)
+    // Two patches to different fields, fired back-to-back without awaiting the first — this is
+    // exactly what happens when a user double-taps an increment button or edits two fields in
+    // quick succession while each commit is still in flight to Supabase.
+    const first = tasks.update('t1', { title: 'Renamed' })
+    const second = tasks.update('t1', { createdAt: 99 })
+    await Promise.all([first, second])
+    const final = await tasks.get('t1')
+    expect(final?.title).toBe('Renamed')
+    expect(final?.createdAt).toBe(99)
   })
 
   it('scopes rows to the current user id', async () => {
